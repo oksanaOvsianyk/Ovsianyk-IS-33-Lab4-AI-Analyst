@@ -122,3 +122,20 @@ def test_prompts_format():
     P.HYP_USER.format(n=5, facts="[]")
     P.ANOMALY_USER.format(facts="{}")
     P.EXEC_USER.format(audience="CEO", metrics="{}")
+
+
+def test_verify_numbers_table_string_and_keys():
+    table = "   country  purchasers\n9       UA         114\n8       PL          43"
+    assert aa.verify_numbers("UA — 114, PL — 43", table)["ok"]
+    assert aa.verify_numbers("UA — 115", table)["unverified"] == ["115"]
+    # числа в ключах словника (top_values) теж є фактами
+    assert aa.verify_numbers("значення '8,99' трапляється 10 разів", {"top_values": {"8,99": 10}})["ok"]
+
+
+def test_ask_empty_result_triggers_fix(data):
+    bad = "result = users[users.registration_date.dt.to_period('M').isin(['2026-06'])]"
+    llm = FakeLLM([{"can_answer": True, "code": bad},
+                   {"can_answer": True, "code": "result = users[users.registration_date.dt.strftime('%Y-%m') == '2026-06']"},
+                   {"answer": "ok", "caveats": ""}])
+    r = aa.ask("реєстрації червня", data, llm)
+    assert len(r.extra["result"]) > 0 and "порожній" in r.extra["attempts"][0]["error"]

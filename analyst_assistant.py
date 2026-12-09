@@ -47,6 +47,7 @@ class GeminiLLM:
         self.temperature = temperature
         self.model = None
         self.calls = 0
+        self.retries = 0
 
     def complete_json(self, system: str, user: str, retries: int = 4) -> dict:
         from google.genai import types
@@ -73,7 +74,10 @@ class GeminiLLM:
                     if "404" in msg or "not found" in msg.lower():
                         break  # модель недоступна — пробуємо наступну зі списку
                     if any(c in msg for c in ("429", "503", "500", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
-                        time.sleep(min(60, 8 * (attempt + 1)))
+                        wait = min(60, 8 * (attempt + 1))
+                        self.retries += 1
+                        print(f"⏳ {model}: ліміт/перевантаження API, повтор через {wait} с")
+                        time.sleep(wait)
                         continue
                     raise
         raise RuntimeError(f"LLM недоступна: {last_err}")
@@ -128,11 +132,13 @@ def user_funnel(data: dict[str, pd.DataFrame]) -> pd.DataFrame:
 # 3. Перевірка чисел (власна функція №6) — захист від галюцинацій
 # ---------------------------------------------------------------------------
 _NUM_RE = re.compile(r"(?<![\w.])[-−]?\d[\d\s ]*(?:[.,]\d+)?\s?%?")
+_NUM_RE_STRICT = re.compile(r"(?<![\w.])[-−]?\d+(?:[.,]\d+)?%?")
 
 
-def _extract_numbers(text: str) -> list[tuple[str, float, bool]]:
+def _extract_numbers(text: str, strict: bool = False) -> list[tuple[str, float, bool]]:
+    """strict=True — без пробілів усередині числа (для фактів: таблиці, де числа розділені пробілами)."""
     out = []
-    for m in _NUM_RE.finditer(text):
+    for m in (_NUM_RE_STRICT if strict else _NUM_RE).finditer(text):
         raw = m.group(0).strip()
         is_pct = raw.endswith("%")
         s = raw.rstrip("%").replace(" ", "").replace(" ", "").replace(",", ".").replace("−", "-")
@@ -145,7 +151,9 @@ def _extract_numbers(text: str) -> list[tuple[str, float, bool]]:
 
 def _collect_fact_numbers(obj, acc: list[float]) -> list[float]:
     if isinstance(obj, dict):
-        for v in obj.values():
+        for k, v in obj.items():
+            if isinstance(k, str):  # ключі теж можуть бути даними: top_values {'8,99': 10}
+                acc.extend(x for _, x, _ in _extract_numbers(k, strict=True))
             _collect_fact_numbers(v, acc)
     elif isinstance(obj, (list, tuple)):
         for v in obj:
@@ -154,7 +162,7 @@ def _collect_fact_numbers(obj, acc: list[float]) -> list[float]:
         if not (isinstance(obj, float) and math.isnan(obj)):
             acc.append(float(obj))
     elif isinstance(obj, str):
-        acc.extend(v for _, v, _ in _extract_numbers(obj))
+        acc.extend(v for _, v, _ in _extract_numbers(obj, strict=True))
     return acc
 
 
@@ -195,7 +203,7 @@ def verify_numbers(text: str, facts, ignore_small_ints: int = 10) -> dict:
     Малі цілі (≤ ignore_small_ints) і роки не перевіряються — це нумерація, «7 днів», «2026».
     """
     if isinstance(facts, str):
-        base = [v for _, v, _ in _extract_numbers(facts)]
+        base = [v for _, v, _ in _extract_numbers(facts, strict=True)]
         groups = []
     else:
         base = _collect_fact_numbers(facts, [])
@@ -225,19 +233,50 @@ def verify_numbers(text: str, facts, ignore_small_ints: int = 10) -> dict:
         v = abs(v)
         return close(np.abs(direct), v, tol_of(v)) or close(deriv, v, tol_of(v))
 
-    checked, unverified = 0, []
-    for raw, v, is_pct in _extract_numbers(text):
+    def tokens(raw, v, is_pct):
+        """'1 344' може бути тисячами, а '305 207 107' — трьома окремими числами.
+        Якщо злите число не підтверджується, перевіряємо частини окремо."""
+        yield raw, v, is_pct
+        parts = re.split(r"[\s\u00a0]+", raw.rstrip("%").strip())
+        if len(parts) > 1:
+            for p in parts:
+                p2 = p.replace(",", ".").replace("−", "-")
+                try:
+                    yield p + ("%" if is_pct else ""), float(p2), is_pct
+                except ValueError:
+                    pass
+
+    def check_one(raw, v, is_pct):
         digits = raw.rstrip("%").strip().replace(",", ".")
         dec = len(digits.split(".")[1]) if "." in digits else 0
         # допуск = половина останнього розряду, як записано в тексті (12.4 -> ±0.05, 12 -> ±0.5)
         tol_of = (lambda _v, d=dec: 0.5 * 10 ** (-d) + 1e-9)
         if not is_pct and float(v).is_integer() and abs(v) <= ignore_small_ints:
-            continue
+            return None
         if 2020 <= v <= 2030 and not is_pct:  # роки
+            return None
+        return ok(v, tol_of)
+
+    checked, unverified = 0, []
+    for raw, v, is_pct in _extract_numbers(text):
+        toks = list(tokens(raw, v, is_pct))
+        whole = check_one(*toks[0])
+        if whole is None:
             continue
-        checked += 1
-        if not ok(v, tol_of):
+        if whole:
+            checked += 1
+            continue
+        if len(toks) == 1:
+            checked += 1
             unverified.append(raw)
+            continue
+        for t in toks[1:]:
+            r = check_one(*t)
+            if r is None:
+                continue
+            checked += 1
+            if not r:
+                unverified.append(t[0])
     return {"checked": checked, "unverified": unverified, "ok": not unverified}
 
 
@@ -473,6 +512,12 @@ def ask(question: str, data: dict[str, pd.DataFrame], llm, max_fix_attempts: int
         code = out.get("code", "")
         try:
             result = run_code(code, data)
+            empty = (isinstance(result, (pd.DataFrame, pd.Series)) and result.empty)
+            if empty and attempt < max_fix_attempts:
+                # порожній результат на непорожніх даних — найчастіше помилка фільтра, а не відповідь
+                raise ValueError("Результат порожній. Найімовірніше, фільтр нічого не знайшов через "
+                                 "невідповідність типів (Period/datetime проти рядка) або регістру значень. "
+                                 "Перевір умови фільтрації.")
             break
         except Exception as e:  # noqa: BLE001
             history.append({"code": code, "error": f"{type(e).__name__}: {e}"})
